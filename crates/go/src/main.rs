@@ -2,7 +2,8 @@
 //!
 //! Runs `scip-go index --output {scratch}/index.scip ./...` (cwd = root) inside
 //! the ADR-017 sandbox (Standard policy) and returns call/reference edges to the
-//! Travsr daemon via the plugin protocol.
+//! Travsr daemon via the plugin protocol. In a `go.work` workspace each module
+//! gets its own pattern: Go limits `./...` to the module it starts in.
 //!
 //! IMPORTANT: `./...` is required. Passing root as a positional arg causes scip-go
 //! to load only `[1/1]` (root package), silently skipping all sub-packages. On a
@@ -18,7 +19,9 @@ use travsr_plugin_sdk::{
     run_plugin, InvokeRequest, InvokeResponse, ParseRequest, ParseResponse, Plugin,
 };
 
-const TIMEOUT_SECS: u64 = 300;
+/// Below the host's 900 s so a run that finishes late can still read its index
+/// and answer. A host older than that limit stops the run at 300 s itself.
+const TIMEOUT_SECS: u64 = 780;
 
 struct GoPhaseB;
 
@@ -82,6 +85,38 @@ fn scip_go_available() -> bool {
     find_scip_go().is_some()
 }
 
+/// One `./<module>/...` pattern per workspace module under `root`: the `go.work`
+/// modules, or just `./...` for a single module or when `go` cannot say.
+fn package_patterns(root: &Path) -> Vec<String> {
+    let listed = std::process::Command::new("go")
+        .args(["list", "-m", "-f", "{{.Dir}}"])
+        .current_dir(root)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    // Go prints resolved paths; `root` may go through a symlink.
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let root = real(root);
+    let patterns: Vec<String> = listed
+        .lines()
+        .filter_map(|dir| {
+            let dir = real(Path::new(dir));
+            let rel = dir.strip_prefix(&root).ok()?;
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            Some(if rel.is_empty() {
+                "./...".to_string()
+            } else {
+                format!("./{rel}/...")
+            })
+        })
+        .collect();
+    if patterns.is_empty() {
+        vec!["./...".to_string()]
+    } else {
+        patterns
+    }
+}
+
 fn run_scip_go(root: &Path, corpus: &str) -> anyhow::Result<InvokeResponse> {
     let bin = find_scip_go().ok_or_else(|| {
         anyhow::anyhow!(
@@ -98,7 +133,7 @@ fn run_scip_go(root: &Path, corpus: &str) -> anyhow::Result<InvokeResponse> {
         .arg("index")
         .arg("--output")
         .arg(&output_path)
-        .arg("./...")
+        .args(package_patterns(root))
         .current_dir(root)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -145,4 +180,64 @@ fn main() {
         .init();
 
     run_plugin(GoPhaseB);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, text).expect("write");
+    }
+
+    /// `(caller_path, caller_line, callee signature)` for every reference.
+    fn refs(resp: &InvokeResponse) -> Vec<(String, u32, String)> {
+        resp.refs
+            .iter()
+            .filter_map(|r| {
+                let callee = resp.nodes.iter().find(|n| n.id == r.callee_id)?;
+                let sig = callee.vname.signature.clone();
+                Some((r.caller_path.clone(), r.caller_line, sig))
+            })
+            .collect()
+    }
+
+    /// Two modules in one `go.work` that call each other: Go limits `./...` to
+    /// the root module, so `lib` was never loaded and neither its own calls nor
+    /// the calls into it were traced.
+    #[test]
+    fn calls_are_traced_in_and_between_workspace_modules() {
+        if !scip_go_available() {
+            eprintln!("scip-go not installed; skipping");
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        write(root, "go.work", "go 1.22\n\nuse (\n\t.\n\t./lib\n)\n");
+        write(root, "go.mod", "module example.com/app\n\ngo 1.22\n");
+        write(root, "lib/go.mod", "module example.com/lib\n\ngo 1.22\n");
+        write(
+            root,
+            "main.go",
+            "package main\n\nimport \"example.com/lib\"\n\nfunc main() { lib.Hello() }\n",
+        );
+        write(root, "util/util.go", "package util\n\nfunc Shout() {}\n");
+        write(
+            root,
+            "lib/lib.go",
+            "package lib\n\nimport \"example.com/app/util\"\n\nfunc Hello() { inner() }\n\nfunc inner() { util.Shout() }\n",
+        );
+
+        let resp = run_scip_go(root, "test").expect("scip-go run");
+        let refs = refs(&resp);
+        let has = |path: &str, line: u32, callee: &str| {
+            refs.iter()
+                .any(|(p, l, s)| p == path && *l == line && s.contains(callee))
+        };
+        assert!(has("main.go", 5, "Hello"), "root to lib: {refs:?}");
+        assert!(has("lib/lib.go", 5, "inner"), "inside lib: {refs:?}");
+        assert!(has("lib/lib.go", 7, "Shout"), "lib to root: {refs:?}");
+    }
 }

@@ -32,8 +32,9 @@ use travsr_core::{Edge, EdgeKind, Language, Node, NodeId, ScipRef, VName};
 use travsr_plugin_sdk::{InvokeResponse, PluginDiagnostic};
 
 /// Maximum reference-occurrence edges emitted per document (per SCIP document,
-/// not per invocation). Keeps memory footprint bounded for large repos.
-const MAX_REF_EDGES_PER_DOC: usize = 5_000;
+/// not per invocation). Bounds a pathological file only: the largest hand-written
+/// file in kubernetes holds 37,437.
+const MAX_REF_EDGES_PER_DOC: usize = 100_000;
 
 /// Ingest a SCIP binary-format file and return Travsr nodes and edges.
 ///
@@ -1000,6 +1001,30 @@ fn is_test_path(path: &str) -> bool {
 mod tests {
     use super::*;
     use travsr_core::Language;
+
+    /// `pkg/apis/core/validation/validation.go` in kubernetes holds 11,585
+    /// references; everything past the 5,000th was dropped without a word.
+    #[test]
+    fn a_large_file_keeps_all_its_references() {
+        let occ = |line: i32, roles: i32| scip::types::Occurrence {
+            range: vec![line, 0, 1],
+            symbol: "scip-go gomod m . `m`/F().".into(),
+            symbol_roles: roles,
+            ..Default::default()
+        };
+        let mut occurrences = vec![occ(0, 1)];
+        occurrences.extend((1..=11_585).map(|line| occ(line, 0)));
+        let index = scip::types::Index {
+            documents: vec![scip::types::Document {
+                relative_path: "a.go".into(),
+                occurrences,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let resp = ingest_index(&index, "", Language::Go, Path::new("")).expect("ingest");
+        assert_eq!(resp.refs.len(), 11_585);
+    }
 
     #[test]
     fn parameter_descriptor_detection() {
