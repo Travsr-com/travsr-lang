@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+Update travsr first: this release needs one that gives an analyzer 15 minutes. An older travsr stops it after 5, and a large Go workspace then ends up with no calls.
+
+### Changed
+
+- **All analyzers built on scip-reader: up to 100,000 references are kept per file (was 5,000).** Large files no longer lose the calls past that point.
+
 ### Fixed
 
 - **Go: calls are traced in every module of a `go.work` workspace.** Go limits `./...` to the module it starts in, so the other modules' own calls, and calls into them, were missing. On Kubernetes that was all of `staging/`.

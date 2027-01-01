@@ -80,6 +80,12 @@ jobs:
       - name: check
         run: cargo check --workspace
 
+      # Without scip-go on PATH the Go tests return early and still pass.
+      - name: install scip-go
+        run: |
+          go install github.com/scip-code/scip-go/cmd/scip-go@v0.2.7
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
       - name: test
         run: cargo test --workspace
 
