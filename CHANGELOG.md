@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+Update travsr first: this release needs one that gives an analyzer 15 minutes. An older travsr stops it after 5, and a large Go workspace then ends up with no calls.
+
+### Changed
+
+- **All analyzers built on scip-reader: up to 100,000 references are kept per file (was 5,000).** Large files no longer lose the calls past that point.
+
+### Fixed
+
+- **Go: calls are traced in every module of a `go.work` workspace.** Go limits `./...` to the module it starts in, so the other modules' own calls, and calls into them, were missing. On Kubernetes that was all of `staging/`.
+- **Go: files built only for Linux are traced on every host.** On macOS and Windows they had no calls at all, and a function with a Linux and a non-Linux version was linked only to the latter. The packages that differ on Linux, and those importing them, are now indexed a second time for Linux. Files that need cgo are still left out of that second run.
+
 ## [0.6.0] - 2026-09-26
 
 Java and Kotlin now index Android Gradle Plugin modules, plus two Swift resolution fixes for calls made from top-level script code. The AGP support needs travsr v1.2.0 or newer, which is what grants the Java and Kotlin sidecars read access to the Android SDK; on an older travsr the sidecar reports `java.android-sdk-missing` or `kotlin.android-sdk-missing` instead of indexing the module.
