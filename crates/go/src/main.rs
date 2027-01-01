@@ -19,7 +19,7 @@
 use anyhow::Context as _;
 use std::collections::HashSet;
 use std::path::Path;
-use travsr_core::Language;
+use travsr_core::{Language, Node};
 use travsr_plugin_sdk::{
     run_plugin, InvokeRequest, InvokeResponse, ParseRequest, ParseResponse, Plugin,
 };
@@ -196,10 +196,10 @@ fn packages_that_differ_on_linux(root: &Path, patterns: &[String]) -> Vec<String
 fn run_scip_go(root: &Path, corpus: &str) -> anyhow::Result<InvokeResponse> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(TIMEOUT_SECS);
     let patterns = package_patterns(root);
-    let mut resp = index_packages(root, corpus, &patterns, &[], deadline)?;
+    let mut resp = index_packages(root, corpus, &patterns, &[], &[], deadline)?;
     let differ = packages_that_differ_on_linux(root, &patterns);
     if !differ.is_empty() {
-        match index_packages(root, corpus, &differ, &LINUX, deadline) {
+        match index_packages(root, corpus, &differ, &LINUX, &resp.nodes, deadline) {
             Ok(linux) => add_new(&mut resp, linux),
             // The host's own index still stands.
             Err(e) => tracing::warn!("Linux-only Go files were not traced: {e}"),
@@ -242,12 +242,14 @@ fn add_new(resp: &mut InvokeResponse, more: InvokeResponse) {
     }));
 }
 
-/// Run scip-go over `patterns` and read its index.
+/// Run scip-go over `patterns` and read its index. `known` holds the definitions
+/// of packages outside `patterns`.
 fn index_packages(
     root: &Path,
     corpus: &str,
     patterns: &[String],
     env: &[(&str, &str)],
+    known: &[Node],
     deadline: std::time::Instant,
 ) -> anyhow::Result<InvokeResponse> {
     let bin = find_scip_go().ok_or_else(|| {
@@ -299,7 +301,7 @@ fn index_packages(
         .unwrap_or(0);
     tracing::info!("scip-go produced {output_size} bytes of SCIP output");
 
-    travsr_lang_scip_reader::ingest(&output_path, corpus, Language::Go, root)
+    travsr_lang_scip_reader::ingest_after(&output_path, corpus, Language::Go, root, known)
 }
 
 fn main() {
@@ -425,5 +427,38 @@ mod tests {
             let key = (&r.caller_path, r.caller_line, r.caller_col, r.callee_id);
             assert!(seen.insert(key), "listed twice: {r:?}");
         }
+    }
+
+    /// The second run covers only the packages that differ on Linux, so a call
+    /// from one of their files to any other package found no definition and was
+    /// dropped: 1,600 calls on Kubernetes, most into its staging modules.
+    #[test]
+    fn linux_only_files_keep_their_calls_into_other_packages() {
+        if !scip_go_available() {
+            eprintln!("scip-go not installed; skipping");
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        write(root, "go.work", "go 1.22\n\nuse (\n\t.\n\t./lib\n)\n");
+        write(root, "go.mod", "module example.com/app\n\ngo 1.22\n");
+        write(root, "lib/go.mod", "module example.com/lib\n\ngo 1.22\n");
+        write(root, "lib/lib.go", "package lib\n\nfunc Hello() {}\n");
+        write(root, "util/util.go", "package util\n\nfunc Shout() {}\n");
+        write(
+            root,
+            "box/box_linux.go",
+            "package box\n\nimport (\n\t\"example.com/app/util\"\n\t\"example.com/lib\"\n)\n\nfunc Open() {\n\tlib.Hello()\n\tutil.Shout()\n}\n",
+        );
+        write(root, "box/box.go", "package box\n");
+
+        let resp = run_scip_go(root, "test").expect("scip-go run");
+        let refs = refs(&resp);
+        let has = |line: u32, callee_in: &str| {
+            refs.iter()
+                .any(|(p, l, s)| p == "box/box_linux.go" && *l == line && s.contains(callee_in))
+        };
+        assert!(has(9, "lib/lib.go"), "another module: {refs:?}");
+        assert!(has(10, "util/util.go"), "another package: {refs:?}");
     }
 }

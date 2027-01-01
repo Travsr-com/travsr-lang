@@ -51,6 +51,19 @@ pub fn ingest(
     language: Language,
     repo_root: &Path,
 ) -> anyhow::Result<InvokeResponse> {
+    ingest_after(scip_path, corpus, language, repo_root, &[])
+}
+
+/// [`ingest`] for a run over part of the repository. A reference to a symbol the
+/// index does not define leads to its definition among `known`, the nodes an
+/// earlier run returned.
+pub fn ingest_after(
+    scip_path: &Path,
+    corpus: &str,
+    language: Language,
+    repo_root: &Path,
+    known: &[Node],
+) -> anyhow::Result<InvokeResponse> {
     let bytes = std::fs::read(scip_path)
         .with_context(|| format!("failed to read SCIP file: {}", scip_path.display()))?;
     if bytes.is_empty() {
@@ -59,7 +72,7 @@ pub fn ingest(
     }
     let index = scip::types::Index::parse_from_bytes(&bytes)
         .with_context(|| format!("failed to parse SCIP protobuf from {}", scip_path.display()))?;
-    ingest_index(&index, corpus, language, repo_root)
+    ingest_index_after(&index, corpus, language, repo_root, known)
 }
 
 /// Ingest an already-decoded [`scip::types::Index`] (useful for unit tests).
@@ -70,6 +83,16 @@ pub fn ingest_index(
     corpus: &str,
     language: Language,
     repo_root: &Path,
+) -> anyhow::Result<InvokeResponse> {
+    ingest_index_after(index, corpus, language, repo_root, &[])
+}
+
+fn ingest_index_after(
+    index: &scip::types::Index,
+    corpus: &str,
+    language: Language,
+    repo_root: &Path,
+    known: &[Node],
 ) -> anyhow::Result<InvokeResponse> {
     let lang_str = language.as_str();
     let mut nodes: Vec<Node> = Vec::new();
@@ -188,6 +211,14 @@ pub fn ingest_index(
                     .with_line(line)
                     .with_end_line(end_line),
             );
+        }
+    }
+
+    // This index's own definition of a symbol wins over an earlier one.
+    for node in known {
+        let path_len = "scip:".len() + node.vname.path.len() + 1;
+        if let Some(symbol) = node.vname.signature.get(path_len..) {
+            def_ids.entry(symbol.to_string()).or_insert(node.id);
         }
     }
 
